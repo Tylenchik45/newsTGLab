@@ -1,11 +1,18 @@
 import httpx
 from config import NEWS_API_KEY
 import asyncio
+import logging
 
 BASE_URL = "https://newsapi.org/v2/"
 TIMEOUT = 15.0
 MAX_ATTEMPTS = 2    # всего попыток при сетевом сбое
 RETRY_DELAY = 1.0   # пауза между попытками, секунд
+COUNTRY_DOMAINS = {
+    "ru": "lenta.ru,rbc.ru,tass.ru,ria.ru",
+    "us": "reuters.com,apnews.com,cnn.com",
+    "de": "bild.de,spiegel.de,zeit.de"
+}
+LOGGER = logging.getLogger(__name__)
 
 
 class NewsError(Exception):
@@ -33,7 +40,7 @@ def _network_message(error: Exception) -> str:
     return "Сетевая ошибка при обращении к NewsAPI. Попробуйте позже."
 
 
-def _parse_response(response: httpx.Response) -> list:
+def _parse_response(response: httpx.Response, endpoint: str) -> list:
     """Проверить ответ NewsAPI и вернуть список статей"""
     # Все ради поимки всевозможных ошибок
     try:
@@ -50,6 +57,8 @@ def _parse_response(response: httpx.Response) -> list:
     if response.status_code != 200 or data.get("status") != "ok":
         raise NewsError(_explain_error(data))
 
+    LOGGER.info("NewsAPI %s: totalResults=%s", endpoint, data.get("totalResults"))
+
     articles = data.get("articles") or []
     return [
         a for a in articles
@@ -64,7 +73,7 @@ async def _request(endpoint: str, params: dict) -> list:
         try:
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
                 response = await client.get(BASE_URL + endpoint, params=params)
-            return _parse_response(response)
+            return _parse_response(response, endpoint)
         except httpx.RequestError as error:
             if attempt == MAX_ATTEMPTS:
                 raise NewsError(_network_message(error)) from error
@@ -75,7 +84,20 @@ async def _request(endpoint: str, params: dict) -> list:
 
 async def get_top_headlines(country: str, category: str, count: int) -> list:
     """Главные новости по стране и категории"""
-    return await _request("top-headlines", {"country": country, "category": category, "pageSize": count})
+    articles = await _request("top-headlines",
+                              {"country": country, "category": category, "pageSize": count})
+    if articles:
+        return articles
+
+    articles = await _request("top-headlines", {"country": country, "pageSize": count})
+    if articles:
+        return articles
+
+    domains = COUNTRY_DOMAINS.get(country)
+    if domains:
+        articles = await _request("everything",
+                                  {"domains": domains, "sortBy": "publishedAt", "pageSize": count})
+    return articles
 
 
 async def search_news(query: str, count: int) -> list:
