@@ -15,7 +15,7 @@ from telegram.ext import (
     ContextTypes,
     MessageHandler,
     filters)
-from telegram.error import NetworkError, TelegramError
+from telegram.error import NetworkError, TelegramError, Conflict, InvalidToken
 import news_api
 import storage
 from config import BOT_TOKEN, NEWS_API_KEY
@@ -169,8 +169,9 @@ async def cmd_news(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except news_api.NewsError as error:
         await update.effective_message.reply_text(str(error))
         return
-    await send_articles(update, articles, "По вашим настройкам новостей не нашлось. " 
-                                          "Смените страну или категорию: /settings")
+    await send_articles(update, articles,
+                        "Свежих новостей для этой страны сейчас нет даже в запасных источниках.\n"
+                        "Попробуйте поиск: /search <тема> — он ищет по всему миру.")
 
 
 async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -278,7 +279,20 @@ def main() -> None:
 
     # У меня плохой впн, при старте рандомно при одних и тех же условиях сетевые ошибки вылетают
     # три попытки стартового подключения
-    application.run_polling(bootstrap_retries=3)
+    try:
+        application.run_polling(bootstrap_retries=3)
+    except InvalidToken:
+        raise SystemExit("Telegram отклонил токен. Проверьте BOT_TOKEN в config.py.")
+    except Conflict:
+        raise SystemExit("Бот уже запущен в другом месте. Остановите второй экземпляр.")
+    except NetworkError as error:
+        raise SystemExit(
+            "Нет связи с Telegram: истёк таймаут подключения.\n"
+            "Включите VPN (или проверьте интернет) и запустите бота снова.\n"
+            f"Техническая информация: {error}"
+        )
+    except TelegramError as error:
+        raise SystemExit(f"Ошибка Telegram API: {error}")
 
 
 if __name__ == "__main__":
