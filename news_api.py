@@ -1,8 +1,11 @@
 import httpx
 from config import NEWS_API_KEY
+import asyncio
 
 BASE_URL = "https://newsapi.org/v2/"
 TIMEOUT = 15.0
+MAX_ATTEMPTS = 2    # всего попыток при сетевом сбое
+RETRY_DELAY = 1.0   # пауза между попытками, секунд
 
 
 class NewsError(Exception):
@@ -20,27 +23,54 @@ def _explain_error(data: dict) -> str:
     return data.get("message") or "Неизвестная ошибка новостного сервиса."
 
 
-async def _request(endpoint: str, params: dict) -> list:
-    """Запрос к NewsAPI; вернуть список статей или NewsError"""
-    params["apiKey"] = NEWS_API_KEY
-    try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            response = await client.get(BASE_URL + endpoint, params=params)
-    except httpx.RequestError:
-        raise NewsError("Не удалось связаться с сервисом новостей. Попробуйте позже.")
+def _network_message(error: Exception) -> str:
+    """Подобрать понятное сообщение по типу сетевой ошибки"""
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)):
+        return ("Не удалось подключиться к NewsAPI. Сервис может быть недоступен "
+                "попробуйте использовать VPN.")
+    if isinstance(error, httpx.TimeoutException):
+        return "NewsAPI не ответил вовремя. Попробуйте ещё раз."
+    return "Сетевая ошибка при обращении к NewsAPI. Попробуйте позже."
 
+
+def _parse_response(response: httpx.Response) -> list:
+    """Проверить ответ NewsAPI и вернуть список статей"""
+    # Все ради поимки всевозможных ошибок
     try:
         data = response.json()
     except ValueError:
         data = {}
+    if not isinstance(data, dict):
+        data = {}
 
     if response.status_code == 429:
         raise NewsError("Исчерпан дневной лимит NewsAPI. Попробуйте завтра.")
+    if response.status_code >= 500:
+        raise NewsError("NewsAPI временно недоступен (ошибка сервера). Попробуйте позже.")
     if response.status_code != 200 or data.get("status") != "ok":
         raise NewsError(_explain_error(data))
 
     articles = data.get("articles") or []
-    return [a for a in articles if a.get("title") and a.get("url") and a["title"] != "[Removed]"]
+    return [
+        a for a in articles
+        if a.get("title") and a.get("url") and a["title"] != "[Removed]"
+    ]
+
+
+async def _request(endpoint: str, params: dict) -> list:
+    """Запрос к NewsAPI; вернуть список статей или NewsError"""
+    params["apiKey"] = NEWS_API_KEY
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                response = await client.get(BASE_URL + endpoint, params=params)
+            return _parse_response(response)
+        except httpx.RequestError as error:
+            if attempt == MAX_ATTEMPTS:
+                raise NewsError(_network_message(error)) from error
+            await asyncio.sleep(RETRY_DELAY)
+
+    raise NewsError("Не удалось получить ответ от NewsAPI.")
 
 
 async def get_top_headlines(country: str, category: str, count: int) -> list:
