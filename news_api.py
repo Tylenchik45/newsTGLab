@@ -1,12 +1,17 @@
+"""Работа с NewsAPI (https://newsapi.org): новости и поиск.
+Указан список запасных источников
+"""
+
 import httpx
 from config import NEWS_API_KEY
 import asyncio
 import logging
 
 BASE_URL = "https://newsapi.org/v2/"
-TIMEOUT = 15.0
+TIMEOUT = 15.0      # секунд на запрос
 MAX_ATTEMPTS = 2    # всего попыток при сетевом сбое
 RETRY_DELAY = 1.0   # пауза между попытками, секунд
+# Крупные издания стран: запасной источник, если top-headlines ничего не дал.
 COUNTRY_DOMAINS = {
     "ru": "lenta.ru,rbc.ru,tass.ru,ria.ru",
     "us": "reuters.com,apnews.com,cnn.com",
@@ -20,6 +25,7 @@ class NewsError(Exception):
 
 
 def _explain_error(data: dict) -> str:
+    """Перевести код ошибки NewsAPI в понятное сообщение"""
     code = data.get("code", "")
     if code in ("apiKeyInvalid", "apiKeyMissing", "apiKeyDisabled"):
         return "Проблема с ключом NewsAPI — проверьте config.py."
@@ -57,9 +63,11 @@ def _parse_response(response: httpx.Response, endpoint: str) -> list:
     if response.status_code != 200 or data.get("status") != "ok":
         raise NewsError(_explain_error(data))
 
+    # Тут будет видно, что пусто именно на стороне API
     LOGGER.info("NewsAPI %s: totalResults=%s", endpoint, data.get("totalResults"))
 
     articles = data.get("articles") or []
+    # Отбрасываем удалённые и неполные статьи
     return [
         a for a in articles
         if a.get("title") and a.get("url") and a["title"] != "[Removed]"
@@ -75,6 +83,7 @@ async def _request(endpoint: str, params: dict) -> list:
                 response = await client.get(BASE_URL + endpoint, params=params)
             return _parse_response(response, endpoint)
         except httpx.RequestError as error:
+            # Сюда попадают обрыв связи, таймауты
             if attempt == MAX_ATTEMPTS:
                 raise NewsError(_network_message(error)) from error
             await asyncio.sleep(RETRY_DELAY)
@@ -83,16 +92,21 @@ async def _request(endpoint: str, params: dict) -> list:
 
 
 async def get_top_headlines(country: str, category: str, count: int) -> list:
-    """Главные новости по стране и категории"""
+    """Главные новости по стране и категории; при пустой выдаче - запасные варианты
+    Покрытие top-headlines по странам кривое, поэтому пробуем:
+    страна+категория -> только страна -> свежие статьи изданий этой страны
+    """
     articles = await _request("top-headlines",
                               {"country": country, "category": category, "pageSize": count})
     if articles:
         return articles
 
+    # Категория может сужать выдачу до нуля - пробуем без неё.
     articles = await _request("top-headlines", {"country": country, "pageSize": count})
     if articles:
         return articles
 
+    # У top-headlines кривое покрытие многих стран - берём свежие статьи через everything
     domains = COUNTRY_DOMAINS.get(country)
     if domains:
         articles = await _request("everything",
