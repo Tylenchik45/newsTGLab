@@ -1,3 +1,12 @@
+"""Telegram-бот newsTGLab: новости и поиск через NewsAPI
+Базовые команды продублированы кнопками
+
+Категория при запасном варианте не фильтруется (домены дают просто свежие статьи изданий).
+Это осознанный компромисс ради того, чтобы /news вообще чтo-тο показывал; для точной тематики есть /search.
+
+Страны добавляются в трёх местах: storage.COUNTRIES, COUNTRY_LABELS в main.py и COUNTRY_DOMAINS в news_api.py.
+"""
+
 import logging
 import sqlite3
 from datetime import datetime
@@ -20,6 +29,7 @@ import news_api
 import storage
 from config import BOT_TOKEN, NEWS_API_KEY
 
+# Ограничения под лимиты Telegram (4096 символов) и NewsAPI (q <= 500)
 MAX_MESSAGE_LEN = 3500
 MAX_DESC_LEN = 200
 MAX_QUERY_LEN = 300
@@ -40,6 +50,8 @@ CATEGORY_LABELS = {
     "business": "Бизнес",
     "science": "Наука",
 }
+# Надписи кнопок меню
+# При нажатии приходят как обычные текстовые сообщения
 BTN_NEWS = "📰 Свежие новости"
 BTN_SEARCH = "🔍 Поиск новостей"
 BTN_SETTINGS = "⚙️ Настройки"
@@ -108,7 +120,7 @@ def format_article(article: dict) -> str:
 
 
 async def reply_html(message, text: str) -> None:
-    """Отправить сообщение со ссылкой, предпросмотр отключен"""
+    """Отправить сообщение со ссылкой, предпросмотр ссылок отключен"""
     await message.reply_text(text, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
@@ -235,6 +247,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Глобальный обработчик"""
     logger = logging.getLogger(__name__)
     if isinstance(context.error, NetworkError):
+        # Сюда попадают и таймауты Telegram
         logger.warning("Сетевая ошибка Telegram: %s", context.error)
         text = "Проблемы с сетью Telegram. Повторите запрос через минуту."
     else:
@@ -245,7 +258,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             await update.effective_message.reply_text(text)
         except TelegramError:
-            pass
+            pass  # сеть всё ещё недоступна
 
 
 def main() -> None:
@@ -266,6 +279,7 @@ def main() -> None:
 
     application = Application.builder().token(BOT_TOKEN).build()
 
+    # Включение обработчиков
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("help", cmd_help))
     application.add_handler(CommandHandler("news", cmd_news))
@@ -277,8 +291,8 @@ def main() -> None:
     application.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
     application.add_error_handler(on_error)
 
-    # У меня плохой впн, при старте рандомно при одних и тех же условиях сетевые ошибки вылетают
-    # три попытки стартового подключения
+    # add_error_handler ловит ошибки только при обработке сообщений
+    # Сбой на старте происходит раньше и выбрасывается из run_polling - поэтому ловим его тут
     try:
         application.run_polling(bootstrap_retries=3)
     except InvalidToken:
