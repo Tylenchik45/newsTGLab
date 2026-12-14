@@ -1,9 +1,12 @@
 import logging
+import sqlite3
 from datetime import datetime
 from html import escape
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    LinkPreviewOptions,
     Update)
 from telegram.ext import (
     Application,
@@ -12,6 +15,7 @@ from telegram.ext import (
     ContextTypes,
     MessageHandler,
     filters)
+from telegram.error import NetworkError, TelegramError
 import news_api
 import storage
 from config import BOT_TOKEN, NEWS_API_KEY
@@ -25,7 +29,8 @@ HELP_TEXT = (
     "/search <текст> — поиск, например: /search космос\n"
     "/settings — страна, категория и количество новостей\n"
     "/help — эта справка\n\n"
-    "Можно просто отправить текст — бот поищет новости по нему."
+    "Можно пользоваться кнопками под полем ввода "
+    "или просто отправить текст — бот поищет новости по нему."
 )
 COUNTRY_LABELS = {"ru": "Россия", "us": "США", "de": "Германия"}
 CATEGORY_LABELS = {
@@ -35,6 +40,16 @@ CATEGORY_LABELS = {
     "business": "Бизнес",
     "science": "Наука",
 }
+BTN_NEWS = "📰 Свежие новости"
+BTN_SEARCH = "🔍 Поиск новостей"
+BTN_SETTINGS = "⚙️ Настройки"
+BTN_HELP = "❓ Справка"
+
+
+def main_keyboard() -> ReplyKeyboardMarkup:
+    """Постоянная клавиатура с базовыми командами под полем ввода."""
+    return ReplyKeyboardMarkup([[BTN_NEWS, BTN_SEARCH], [BTN_SETTINGS, BTN_HELP]], resize_keyboard=True,
+                               input_field_placeholder="Команда или поисковый запрос…")
 
 
 def settings_text(settings: dict) -> str:
@@ -93,8 +108,8 @@ def format_article(article: dict) -> str:
 
 
 async def reply_html(message, text: str) -> None:
-    """Отправить сообщение со ссылкой"""
-    await message.reply_text(text, parse_mode="HTML")
+    """Отправить сообщение со ссылкой, предпросмотр отключен"""
+    await message.reply_text(text, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 
 async def send_articles(update: Update, articles: list, empty_text: str) -> None:
@@ -163,9 +178,24 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await do_search(update, " ".join(context.args))
 
 
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Вернуть кнопки меню, если клавиатура была скрыта."""
+    await update.effective_message.reply_text("Главное меню:", reply_markup=main_keyboard())
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Любое текстовое сообщение считаем поисковым запросом"""
-    await do_search(update, update.effective_message.text)
+    """Кнопки меню и обычный текст"""
+    text = update.effective_message.text.strip()
+    if text == BTN_NEWS:
+        await cmd_news(update, context)
+    elif text == BTN_SEARCH:
+        await update.effective_message.reply_text("Отправьте поисковый запрос текстом, например: космос")
+    elif text == BTN_SETTINGS:
+        await cmd_settings(update, context)
+    elif text == BTN_HELP:
+        await cmd_help(update, context)
+    else:
+        await do_search(update, text)
 
 
 async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -202,11 +232,18 @@ async def cmd_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Глобальный обработчик"""
-    logging.getLogger(__name__).error("Необработанная ошибка", exc_info=context.error)
+    logger = logging.getLogger(__name__)
+    if isinstance(context.error, NetworkError):
+        logger.warning("Сетевая ошибка Telegram: %s", context.error)
+        text = "Проблемы с сетью Telegram. Повторите запрос через минуту."
+    else:
+        logger.error("Необработанная ошибка", exc_info=context.error)
+        text = "Произошла непредвиденная ошибка. Попробуйте позже."
+
     if isinstance(update, Update) and update.effective_message:
         try:
-            await update.effective_message.reply_text("Произошла непредвиденная ошибка. Попробуйте позже.")
-        except Exception:
+            await update.effective_message.reply_text(text)
+        except TelegramError:
             pass
 
 
@@ -219,12 +256,13 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
     if "ВСТАВЬТЕ" in BOT_TOKEN or "ВСТАВЬТЕ" in NEWS_API_KEY:
-        raise SystemExit(
-            "Заполните BOT_TOKEN и NEWS_API_KEY в config.py "
-            "(шаблон — config_example.py)."
-        )
+        raise SystemExit("Заполните BOT_TOKEN и NEWS_API_KEY в config.py ")
 
-    storage.init_db()
+    try:
+        storage.init_db()
+    except sqlite3.Error as error:
+        raise SystemExit(f"Не удалось открыть базу настроек: {error}")
+
     application = Application.builder().token(BOT_TOKEN).build()
 
     application.add_handler(CommandHandler("start", cmd_start))
@@ -232,12 +270,15 @@ def main() -> None:
     application.add_handler(CommandHandler("news", cmd_news))
     application.add_handler(CommandHandler("search", cmd_search))
     application.add_handler(CommandHandler("settings", cmd_settings))
+    application.add_handler(CommandHandler("menu", cmd_menu))
     application.add_handler(CallbackQueryHandler(on_button))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     application.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
     application.add_error_handler(on_error)
 
-    application.run_polling()
+    # У меня плохой впн, при старте рандомно при одних и тех же условиях сетевые ошибки вылетают
+    # три попытки стартового подключения
+    application.run_polling(bootstrap_retries=3)
 
 
 if __name__ == "__main__":
